@@ -1,76 +1,69 @@
 import argv
+import distributed_spawn
+import gleam/erlang/node
 import gleam/erlang/process
 import gleam/int
 import gleam/io
 import gleam/list
+import node_utils
 import solver1
 
 const practically_infinite_timeout = 999_999_999
 
-fn spawn_and_register_workers(
+// Spawns workers on remote nodes and registers them
+fn spawn_and_register_workers_distributed(
   boss_subject: process.Subject(BossMessage),
   k: Int,
   n: Int,
+  worker_nodes: List(String),
 ) -> List(process.Subject(WorkerMessage)) {
-  accumulate_worker_subjects(boss_subject, k, n, [])
+  accumulate_worker_subjects_distributed(boss_subject, k, n, [], worker_nodes)
 }
 
 fn all_workers_spawned(remaining: Int) -> Bool {
   remaining == 0
 }
 
-fn handle_worker_registration(
+// Distributed version: spawns workers on remote nodes
+fn accumulate_worker_subjects_distributed(
   boss_subject: process.Subject(BossMessage),
   k: Int,
   remaining: Int,
   acc: List(process.Subject(WorkerMessage)),
-  worker_subject: process.Subject(WorkerMessage),
-) -> List(process.Subject(WorkerMessage)) {
-  accumulate_worker_subjects(
-    boss_subject,
-    k,
-    remaining - 1,
-    list.append(acc, [worker_subject]),
-  )
-}
-
-fn handle_chunk_result_message(
-  boss_subject: process.Subject(BossMessage),
-  k: Int,
-  remaining: Int,
-  acc: List(process.Subject(WorkerMessage)),
-) -> List(process.Subject(WorkerMessage)) {
-  accumulate_worker_subjects(boss_subject, k, remaining, acc)
-}
-
-fn handle_worker_receive_error(
-  acc: List(process.Subject(WorkerMessage)),
-) -> List(process.Subject(WorkerMessage)) {
-  acc
-}
-
-fn accumulate_worker_subjects(
-  boss_subject: process.Subject(BossMessage),
-  k: Int,
-  remaining: Int,
-  acc: List(process.Subject(WorkerMessage)),
+  worker_nodes: List(String),
 ) -> List(process.Subject(WorkerMessage)) {
   case all_workers_spawned(remaining) {
     True -> acc
     False -> {
-      process.spawn(fn() { worker_register(boss_subject, k) })
+      let node_name = case worker_nodes {
+        [] -> node.self()
+        [head, ..] -> node_utils.from_string(head)
+      }
+      // Use distributed_spawn.spawn_remote to start worker on remote node
+      let _pid =
+        distributed_spawn.spawn_remote(node_name, "project1_worker", "start")
+      let next_nodes = case worker_nodes {
+        [] -> []
+        [_head, ..tail] -> tail
+      }
       case process.receive(boss_subject, practically_infinite_timeout) {
         Ok(WorkerRegistered(worker_subject)) ->
-          handle_worker_registration(
+          accumulate_worker_subjects_distributed(
+            boss_subject,
+            k,
+            remaining - 1,
+            list.append(acc, [worker_subject]),
+            next_nodes,
+          )
+        Ok(ChunkResult(_)) ->
+          accumulate_worker_subjects_distributed(
             boss_subject,
             k,
             remaining,
             acc,
-            worker_subject,
+            next_nodes,
           )
-        Ok(ChunkResult(_)) ->
-          handle_chunk_result_message(boss_subject, k, remaining, acc)
-        Error(_) -> handle_worker_receive_error(acc)
+        Error(_) -> acc
       }
     }
   }
@@ -192,18 +185,25 @@ fn handle_final_results(
   Nil
 }
 
-fn boss(
+// Distributed boss: takes worker_nodes as argument
+fn boss_distributed(
   start: Int,
   end_: Int,
   k: Int,
   chunk_size: Int,
   main_subject: process.Subject(List(Int)),
+  worker_nodes: List(String),
 ) -> Nil {
   let boss_subject = process.new_subject()
   let last_start = end_
   let chunk_ranges = chunk_ranges_from_starts(start, last_start, chunk_size)
   let worker_subjects =
-    spawn_and_register_workers(boss_subject, k, list.length(chunk_ranges))
+    spawn_and_register_workers_distributed(
+      boss_subject,
+      k,
+      list.length(chunk_ranges),
+      worker_nodes,
+    )
   list.zip(chunk_ranges, worker_subjects)
   |> list.each(fn(pair) {
     let chunk = pair.0
@@ -219,14 +219,18 @@ fn boss(
   Nil
 }
 
-pub fn run_actor_model(
+// Distributed run: takes worker_nodes as argument
+pub fn run_actor_model_distributed(
   start: Int,
   end_: Int,
   k: Int,
   chunk_size: Int,
+  worker_nodes: List(String),
 ) -> List(Int) {
   let main_subject = process.new_subject()
-  process.spawn(fn() { boss(start, end_, k, chunk_size, main_subject) })
+  process.spawn(fn() {
+    boss_distributed(start, end_, k, chunk_size, main_subject, worker_nodes)
+  })
 
   case process.receive(main_subject, practically_infinite_timeout) {
     Ok(result) -> result
@@ -234,28 +238,33 @@ pub fn run_actor_model(
   }
 }
 
-fn parse_args(args: List(String)) -> Result(#(Int, Int), String) {
+// Parse args: gleam run <N> <k> <worker_node1> <worker_node2> ...
+fn parse_args_distributed(
+  args: List(String),
+) -> Result(#(Int, Int, List(String)), String) {
   case args {
-    [n_str, k_str] ->
+    [n_str, k_str, ..worker_nodes] ->
       case int.parse(n_str) {
         Ok(end_) ->
           case int.parse(k_str) {
-            Ok(k) -> Ok(#(end_, k))
+            Ok(k) -> Ok(#(end_, k, worker_nodes))
             Error(_) -> Error("Error: k must be an integer.")
           }
         Error(_) -> Error("Error: N must be an integer.")
       }
-    _ -> Error("Usage: gleam run <N> <k>")
+    _ -> Error("Usage: gleam run <N> <k> <worker_node1> <worker_node2> ...")
   }
 }
 
-fn compute_and_sort_solutions(
+fn compute_and_sort_solutions_distributed(
   start: Int,
   end_: Int,
   k: Int,
   chunk_size: Int,
+  worker_nodes: List(String),
 ) -> List(Int) {
-  let solutions = run_actor_model(start, end_, k, chunk_size)
+  let solutions =
+    run_actor_model_distributed(start, end_, k, chunk_size, worker_nodes)
   list.sort(solutions, int.compare)
 }
 
@@ -274,14 +283,21 @@ fn print_results(end_: Int, k: Int, sorted_solutions: List(Int)) {
   }
 }
 
+// Main for distributed version
 pub fn main() {
   let args = argv.load().arguments
-  case parse_args(args) {
-    Ok(#(end_, k)) -> {
+  case parse_args_distributed(args) {
+    Ok(#(end_, k, worker_nodes)) -> {
       let start = 1
       let chunk_size = 250_000
       let sorted_solutions =
-        compute_and_sort_solutions(start, end_, k, chunk_size)
+        compute_and_sort_solutions_distributed(
+          start,
+          end_,
+          k,
+          chunk_size,
+          worker_nodes,
+        )
       print_results(end_, k, sorted_solutions)
     }
     Error(msg) -> io.println(msg)
